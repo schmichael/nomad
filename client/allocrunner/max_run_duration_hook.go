@@ -36,7 +36,7 @@ type maxRunDurationHook struct {
 	alloc *structs.Allocation
 
 	state             maxRunState
-	timerStop         func() bool
+	timer             *time.Timer
 	deadline          time.Time
 	maxRunDuration    time.Duration
 	hasMaxRunDuration bool
@@ -97,23 +97,10 @@ func (h *maxRunDurationHook) Shutdown() {
 }
 
 func (h *maxRunDurationHook) stop() {
-	switch h.state {
-	case maxRunUnarmed:
-		// Nothing armed, so nothing to stop
-	case maxRunArmed:
-		// Update state based on whether timer fired or was still pending
-		if pending := h.timerStop(); pending {
-			h.state = maxRunUnarmed
-		} else {
-			h.state = maxRunFired
-		}
-
-		// Allow timer to be gc'd
-		h.timerStop = nil
-	case maxRunFired:
-		// Already fired, so nothing to stop
-	case maxRunClosed:
-		// Already shutdown, so nothing to stop
+	if h.state == maxRunArmed {
+		h.timer.Stop()
+		h.timer = nil
+		h.state = maxRunUnarmed
 	}
 }
 
@@ -182,20 +169,21 @@ func (h *maxRunDurationHook) resetTimer() {
 		"deadline", deadline,
 	)
 
-	timer := time.AfterFunc(remaining, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(deadline), func() {
 		h.mu.Lock()
-		if h.state == maxRunClosed {
-			// Already terminal, exit
+		// Stop can't cancel a callback already waiting for the lock.
+		if h.timer != timer {
 			h.mu.Unlock()
 			return
 		}
 		h.state = maxRunFired
-		h.timerStop = nil
+		h.timer = nil
 		h.mu.Unlock()
 
 		h.onTimeout(deadline)
 	})
-	h.timerStop = timer.Stop
+	h.timer = timer
 	h.state = maxRunArmed
 }
 
